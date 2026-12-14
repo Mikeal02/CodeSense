@@ -38,7 +38,9 @@ const RateLimitStatus = forwardRef<HTMLDivElement, RateLimitStatusProps>(({ gith
       setRateLimit(data.rate);
     } catch (err) {
       setError("Failed to fetch");
-      console.error("Rate limit fetch error:", err);
+      // Rate-limit status is optional; a transient provider failure should not
+      // create a console error or interfere with the rest of the workspace.
+      console.warn("GitHub rate limit status is temporarily unavailable", err);
     } finally {
       setIsLoading(false);
     }

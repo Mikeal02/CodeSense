@@ -1,99 +1,107 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { z } from "npm:zod@3.23.8";
+import { corsHeaders as baseCorsHeaders } from "npm:@supabase/supabase-js@2/cors";
 
 const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-github-token',
+  ...baseCorsHeaders,
+  "Access-Control-Allow-Headers": `${baseCorsHeaders["Access-Control-Allow-Headers"]}, x-github-token`,
 };
+
+const requestSchema = z.object({
+  endpoint: z.string().min(1).max(2048).regex(/^\/(?!\/)[^\\\s]*$/),
+  method: z.enum(["GET"]).default("GET"),
+});
 
 serve(async (req) => {
   // Handle CORS preflight requests
   if (req.method === 'OPTIONS') {
-    return new Response(null, { headers: corsHeaders });
+    return new Response("ok", { headers: corsHeaders });
   }
 
   try {
-    const { endpoint, method = 'GET' } = await req.json();
-    
-    if (!endpoint) {
+    const parsedRequest = requestSchema.safeParse(await req.json());
+    if (!parsedRequest.success) {
       return new Response(
-        JSON.stringify({ error: 'Missing endpoint parameter' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        JSON.stringify({ error: "Invalid request", details: parsedRequest.error.flatten() }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+    const { endpoint, method } = parsedRequest.data;
+
+    // Get user-provided token from header (if any)
+    const userToken = req.headers.get("x-github-token")?.trim() || null;
+    const serverToken = Deno.env.get("GITHUB_TOKEN")?.trim() || null;
+    const githubUrl = new URL(endpoint, "https://api.github.com");
+    if (githubUrl.origin !== "https://api.github.com") {
+      return new Response(
+        JSON.stringify({ error: "Only GitHub API endpoints are allowed" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    // Get user-provided token from header (if any)
-    const userToken = req.headers.get('x-github-token');
-    
-    // Use user token if provided, otherwise fall back to server token
-    const githubToken = userToken || Deno.env.get('GITHUB_TOKEN');
+    const attempts: Array<{ token: string | null; source: string }> = [];
+    if (userToken) attempts.push({ token: userToken, source: "user" });
+    if (serverToken && serverToken !== userToken) attempts.push({ token: serverToken, source: "server" });
+    attempts.push({ token: null, source: "unauthenticated" });
 
-    // Build headers - allow unauthenticated requests with lower rate limits
-    const githubHeaders: HeadersInit = {
-      'Accept': 'application/vnd.github.v3+json',
-      'User-Agent': 'Lovable-CodebaseViewer'
-    };
+    let githubResponse: Response | null = null;
+    for (const attempt of attempts) {
+      const githubHeaders: Record<string, string> = {
+        Accept: "application/vnd.github.v3+json",
+        "User-Agent": "Lovable-CodebaseViewer",
+      };
+      if (attempt.token) githubHeaders.Authorization = `Bearer ${attempt.token}`;
 
-    if (githubToken) {
-      githubHeaders['Authorization'] = `Bearer ${githubToken}`;
-      console.log(`Using ${userToken ? 'user-provided' : 'server default'} GitHub token`);
-    } else {
-      console.log('No GitHub token available - using unauthenticated requests (lower rate limits)');
+      console.log(`Proxying GitHub request with ${attempt.source} access`);
+      const response = await fetch(githubUrl, { method, headers: githubHeaders, redirect: "error" });
+      if (response.status === 401 && attempt.token) {
+        console.warn(`GitHub rejected the ${attempt.source} token (401); trying the next access option`);
+        continue;
+      }
+      githubResponse = response;
+      break;
     }
 
-    // Build the GitHub API URL
-    const githubUrl = endpoint.startsWith('https://') 
-      ? endpoint 
-      : `https://api.github.com${endpoint.startsWith('/') ? endpoint : '/' + endpoint}`;
-
-    console.log(`Proxying request to: ${githubUrl}`);
-
-    // Make the request to GitHub API
-    const githubResponse = await fetch(githubUrl, {
-      method,
-      headers: githubHeaders
-    });
+    if (!githubResponse) {
+      throw new Error("GitHub request could not be completed");
+    }
 
     // Get rate limit info for logging
-    const rateLimit = githubResponse.headers.get('x-ratelimit-remaining');
-    const rateLimitReset = githubResponse.headers.get('x-ratelimit-reset');
+    const rateLimit = githubResponse.headers.get("x-ratelimit-remaining");
+    const rateLimitReset = githubResponse.headers.get("x-ratelimit-reset");
     console.log(`GitHub API rate limit remaining: ${rateLimit}, resets at: ${rateLimitReset}`);
 
     if (!githubResponse.ok) {
       const errorText = await githubResponse.text();
       console.error(`GitHub API error: ${githubResponse.status} - ${errorText}`);
       return new Response(
-        JSON.stringify({ 
+        JSON.stringify({
           error: `GitHub API error: ${githubResponse.status}`,
-          details: errorText 
+          details: errorText,
         }),
-        { 
-          status: githubResponse.status, 
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' } 
-        }
+        { status: githubResponse.status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
     const data = await githubResponse.json();
-    
     return new Response(
       JSON.stringify(data),
-      { 
+      {
         status: 200, 
-        headers: { 
-          ...corsHeaders, 
-          'Content-Type': 'application/json',
-          'X-RateLimit-Remaining': rateLimit || '',
-          'X-RateLimit-Reset': rateLimitReset || ''
-        } 
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json",
+          "X-RateLimit-Remaining": rateLimit || "",
+          "X-RateLimit-Reset": rateLimitReset || "",
+        },
       }
     );
-
   } catch (error: unknown) {
-    console.error('Proxy error:', error);
+    console.error("Proxy error:", error);
     const message = error instanceof Error ? error.message : 'Internal server error';
     return new Response(
       JSON.stringify({ error: message }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }
 });
